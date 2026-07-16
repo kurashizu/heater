@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Build artifacts for the SPIR-V blob
+shaders/*.spv

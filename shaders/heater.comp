@@ -1,0 +1,85 @@
+#version 450
+
+// Heater compute shader.
+// Uses an atomic counter as a side-effect anchor so the driver can't
+// optimize the body away, plus a tight xorshift+FMA loop that hammers
+// the SMs and memory subsystem. We write to *all* threads in the
+// dispatched grid, every iteration, with a stride that covers the
+// entire buffer so we get maximum memory traffic regardless of group
+// count.
+
+#extension GL_KHR_shader_subgroup_basic : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer InOutBuf {
+    uint data[];
+} io_buf;
+
+layout(set = 0, binding = 1, std430) buffer CounterBuf {
+    uint counter;
+} counter_buf;
+
+layout(push_constant) uniform PC {
+    uint inner_iters;
+    uint buffer_size;
+} pc;
+
+uint xorshift(uint x) {
+    x ^= x << 13u;
+    x ^= x >> 17u;
+    x ^= x << 5u;
+    return x;
+}
+
+uint fnv1a(uint h, uint v) {
+    // FNV-1a hash; cheap, well-known, kept off the critical path.
+    h ^= v;
+    h *= 0x01000193u;
+    return h;
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint base = tid;
+    // Stride = total threads in grid; each thread touches every
+    // (grid_stride)-th slot, so when the grid is sparse we still cover
+    // the whole buffer.
+    uint stride = max(gl_WorkGroupSize.x * gl_NumWorkGroups.x, 1u);
+    uint N = pc.buffer_size;
+
+    // Anchor: bump the global counter once at start so the compiler
+    // can't prove the body is dead.
+    atomicAdd(counter_buf.counter, 1u);
+
+    uint state = (tid * 2654435761u) ^ pc.inner_iters;
+
+    for (uint i = 0u; i < pc.inner_iters; ++i) {
+        // Read-modify-write a different slot each iteration.
+        uint v = io_buf.data[tid];
+        v = xorshift(v ^ state ^ (i * 0x9E3779B9u));
+        v = fnv1a(v, i);
+        // Pure ALU burn: 32 FMAs per thread per iteration.
+        // Keeps the SIMD/VALU pipeline saturated so the GPU draws
+        // maximum power even when memory latency would otherwise
+        // leave the math units idle.
+        float f = float(v);
+        for (uint j = 0u; j < 32u; ++j) {
+            f = fma(f, 1.0000001, 1.0);
+        }
+        v = uint(f);
+        state = v;
+        io_buf.data[tid] = v;
+
+        tid += stride;
+        if (tid >= N) {
+            tid = base;
+        }
+    }
+
+    // Anchor: bump counter at end, then read+write a slot at the
+    // thread's base index, to give the scheduler something to wait
+    // for at the end of the dispatch.
+    atomicAdd(counter_buf.counter, 1u);
+    io_buf.data[base] = state;
+}
